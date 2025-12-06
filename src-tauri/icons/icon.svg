@@ -1,0 +1,40 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#3182F6;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#1E40AF;stop-opacity:1" />
+    </linearGradient>
+    <linearGradient id="terminalGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#1B1D21;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#0F1114;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+  
+  <!-- Background circle -->
+  <circle cx="256" cy="256" r="240" fill="url(#bgGradient)"/>
+  
+  <!-- Terminal window -->
+  <rect x="80" y="120" width="352" height="272" rx="8" fill="url(#terminalGradient)"/>
+  
+  <!-- Terminal window header -->
+  <rect x="80" y="120" width="352" height="40" rx="8" fill="#2D3748"/>
+  <circle cx="100" cy="140" r="6" fill="#EF4444"/>
+  <circle cx="120" cy="140" r="6" fill="#F59E0B"/>
+  <circle cx="140" cy="140" r="6" fill="#10B981"/>
+  
+  <!-- Terminal prompt lines -->
+  <text x="100" y="200" font-family="Monaco, 'Courier New', monospace" font-size="24" fill="#10B981">$</text>
+  <rect x="130" y="185" width="280" height="4" rx="2" fill="#4B5563"/>
+  
+  <text x="100" y="240" font-family="Monaco, 'Courier New', monospace" font-size="24" fill="#10B981">$</text>
+  <rect x="130" y="225" width="200" height="4" rx="2" fill="#4B5563"/>
+  
+  <!-- Lightning bolt for "minute" / speed -->
+  <path d="M 320 180 L 340 240 L 320 240 L 360 320 L 340 280 L 360 280 L 320 180 Z" fill="#FCD34D" stroke="#F59E0B" stroke-width="3"/>
+  
+  <!-- Connection dots -->
+  <circle cx="380" cy="200" r="4" fill="#10B981"/>
+  <circle cx="400" cy="200" r="4" fill="#10B981"/>
+  <circle cx="420" cy="200" r="4" fill="#10B981"/>
+</svg>
+

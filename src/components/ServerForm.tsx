@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect } from "react";
 import {
   Box,
   Button,
@@ -20,12 +20,13 @@ import {
   Textarea,
   HStack,
   Spinner,
-} from '@chakra-ui/react';
-import { useStore } from '../store/useStore';
-import { ServerConfig } from '../types';
-import { invoke } from '@tauri-apps/api/core';
+} from "@chakra-ui/react";
+import { useStore } from "../store/useStore";
+import { ServerConfig } from "../types";
+import { invoke } from "@tauri-apps/api/core";
 
 // Parse SSH command string to extract server configuration
+// Supports sequential approach: ssh -i bastion-key.pem user@bastion -t "ssh -i target-key.pem user@target"
 function parseSSHCommand(command: string): Partial<{
   host: string;
   port: string;
@@ -51,36 +52,190 @@ function parseSSHCommand(command: string): Partial<{
   command = command.trim();
 
   // Skip if doesn't start with ssh
-  if (!command.startsWith('ssh ')) {
+  if (!command.startsWith("ssh ")) {
     return result;
   }
 
   // Remove 'ssh' prefix
   command = command.substring(4).trim();
 
-  // Parse arguments
+  // Check for sequential approach: look for -t followed by quoted ssh command
+  const sequentialMatch = command.match(/^(.+?)\s+-t\s+["'](.+?)["']$/);
+
+  if (sequentialMatch) {
+    // Sequential approach: bastion first, then target
+    const bastionPart = sequentialMatch[1].trim();
+    const targetPart = sequentialMatch[2].trim();
+
+    // Parse bastion part (first SSH command)
+    const bastionArgs = parseArgs(bastionPart);
+    let bastionKeyPath: string | undefined;
+    let bastionPort: string | undefined;
+    let bastionHost: string | undefined;
+    let bastionUsername: string | undefined;
+
+    let i = 0;
+    while (i < bastionArgs.length) {
+      const arg = bastionArgs[i];
+      if (arg === "-i" && i + 1 < bastionArgs.length) {
+        bastionKeyPath = bastionArgs[i + 1];
+        i += 2;
+      } else if (arg === "-p" && i + 1 < bastionArgs.length) {
+        bastionPort = bastionArgs[i + 1];
+        i += 2;
+      } else if (arg.startsWith("-")) {
+        i++;
+      } else {
+        // This should be the bastion host
+        const bastionMatch = arg.match(/^([^@]+)@(.+)$/);
+        if (bastionMatch) {
+          bastionUsername = bastionMatch[1];
+          bastionHost = bastionMatch[2];
+        } else {
+          bastionHost = arg;
+        }
+        break;
+      }
+    }
+
+    if (bastionHost) {
+      result.bastionHost = bastionHost;
+      if (bastionUsername) result.bastionUsername = bastionUsername;
+      if (bastionPort) result.bastionPort = bastionPort;
+      if (bastionKeyPath) result.bastionKeyPath = bastionKeyPath;
+    }
+
+    // Parse target part (second SSH command inside quotes)
+    if (targetPart.startsWith("ssh ")) {
+      const targetCmd = targetPart.substring(4).trim();
+      const targetArgs = parseArgs(targetCmd);
+
+      let j = 0;
+      let keyPath: string | undefined;
+      let port: string | undefined;
+
+      while (j < targetArgs.length) {
+        const arg = targetArgs[j];
+        if (arg === "-i" && j + 1 < targetArgs.length) {
+          keyPath = targetArgs[j + 1];
+          j += 2;
+        } else if (arg === "-p" && j + 1 < targetArgs.length) {
+          port = targetArgs[j + 1];
+          j += 2;
+        } else if (arg.startsWith("-")) {
+          j++;
+        } else {
+          // This should be the target host
+          const targetMatch = arg.match(/^([^@]+)@(.+)$/);
+          if (targetMatch) {
+            result.username = targetMatch[1];
+            result.host = targetMatch[2];
+          } else {
+            result.host = arg;
+          }
+          break;
+        }
+      }
+
+      if (keyPath) result.keyPath = keyPath;
+      if (port) result.port = port;
+    }
+  } else {
+    // Direct connection or ProxyJump approach (legacy support)
+    const args = parseArgs(command);
+    let i = 0;
+    let keyPath: string | undefined;
+    let port: string | undefined;
+    let bastionKeyPath: string | undefined;
+    let jumpHost: string | undefined;
+
+    // Parse options
+    while (i < args.length) {
+      const arg = args[i];
+
+      if (arg === "-i" && i + 1 < args.length) {
+        // Check if this is for bastion or target
+        // If we've seen -J, this key is for bastion, otherwise for target
+        if (jumpHost !== undefined) {
+          bastionKeyPath = args[i + 1];
+        } else {
+          keyPath = args[i + 1];
+        }
+        i += 2;
+      } else if (arg === "-p" && i + 1 < args.length) {
+        port = args[i + 1];
+        i += 2;
+      } else if (arg === "-J" && i + 1 < args.length) {
+        jumpHost = args[i + 1];
+        i += 2;
+      } else if (arg.startsWith("-")) {
+        i++;
+      } else {
+        // This should be the target host
+        break;
+      }
+    }
+
+    // Parse target host (username@host or just host)
+    if (i < args.length) {
+      const target = args[i];
+      const targetMatch = target.match(/^([^@]+)@(.+)$/);
+      if (targetMatch) {
+        result.username = targetMatch[1];
+        result.host = targetMatch[2];
+      } else {
+        result.host = target;
+      }
+    }
+
+    // Parse jump host (bastion) for ProxyJump
+    if (jumpHost) {
+      const jumpMatch = jumpHost.match(/^([^@]+)@([^:]+)(?::(\d+))?$/);
+      if (jumpMatch) {
+        result.bastionUsername = jumpMatch[1];
+        result.bastionHost = jumpMatch[2];
+        if (jumpMatch[3]) {
+          result.bastionPort = jumpMatch[3];
+        }
+      }
+    }
+
+    // Set extracted values
+    if (keyPath) result.keyPath = keyPath;
+    if (port) result.port = port;
+    if (bastionKeyPath) result.bastionKeyPath = bastionKeyPath;
+  }
+
+  return result;
+}
+
+// Helper function to parse command arguments (handles quotes)
+function parseArgs(command: string): string[] {
   const args: string[] = [];
-  let currentArg = '';
+  let currentArg = "";
   let inQuotes = false;
-  let quoteChar = '';
+  let quoteChar = "";
 
   for (let i = 0; i < command.length; i++) {
     const char = command[i];
 
-    if ((char === '"' || char === "'") && (i === 0 || command[i - 1] !== '\\')) {
+    if (
+      (char === '"' || char === "'") &&
+      (i === 0 || command[i - 1] !== "\\")
+    ) {
       if (!inQuotes) {
         inQuotes = true;
         quoteChar = char;
       } else if (char === quoteChar) {
         inQuotes = false;
-        quoteChar = '';
+        quoteChar = "";
       } else {
         currentArg += char;
       }
-    } else if (char === ' ' && !inQuotes) {
+    } else if (char === " " && !inQuotes) {
       if (currentArg) {
         args.push(currentArg);
-        currentArg = '';
+        currentArg = "";
       }
     } else {
       currentArg += char;
@@ -90,69 +245,7 @@ function parseSSHCommand(command: string): Partial<{
     args.push(currentArg);
   }
 
-  let i = 0;
-  let keyPath: string | undefined;
-  let port: string | undefined;
-  let bastionKeyPath: string | undefined;
-  let jumpHost: string | undefined;
-
-  // Parse options
-  while (i < args.length) {
-    const arg = args[i];
-
-    if (arg === '-i' && i + 1 < args.length) {
-      // Check if this is for bastion or target
-      // If we've seen -J, this key is for bastion, otherwise for target
-      if (jumpHost !== undefined) {
-        bastionKeyPath = args[i + 1];
-      } else {
-        keyPath = args[i + 1];
-      }
-      i += 2;
-    } else if (arg === '-p' && i + 1 < args.length) {
-      port = args[i + 1];
-      i += 2;
-    } else if (arg === '-J' && i + 1 < args.length) {
-      jumpHost = args[i + 1];
-      i += 2;
-    } else if (arg.startsWith('-')) {
-      i++;
-    } else {
-      // This should be the target host
-      break;
-    }
-  }
-
-  // Parse target host (username@host or just host)
-  if (i < args.length) {
-    const target = args[i];
-    const targetMatch = target.match(/^([^@]+)@(.+)$/);
-    if (targetMatch) {
-      result.username = targetMatch[1];
-      result.host = targetMatch[2];
-    } else {
-      result.host = target;
-    }
-  }
-
-  // Parse jump host (bastion)
-  if (jumpHost) {
-    const jumpMatch = jumpHost.match(/^([^@]+)@([^:]+)(?::(\d+))?$/);
-    if (jumpMatch) {
-      result.bastionUsername = jumpMatch[1];
-      result.bastionHost = jumpMatch[2];
-      if (jumpMatch[3]) {
-        result.bastionPort = jumpMatch[3];
-      }
-    }
-  }
-
-  // Set extracted values
-  if (keyPath) result.keyPath = keyPath;
-  if (port) result.port = port;
-  if (bastionKeyPath) result.bastionKeyPath = bastionKeyPath;
-
-  return result;
+  return args;
 }
 
 interface ServerFormProps {
@@ -163,24 +256,29 @@ interface ServerFormProps {
 
 export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
   const { addServer, updateServer, pemKeys, servers } = useStore();
-  const editingServer = serverId ? servers.find((s) => s.id === serverId) : null;
+  const editingServer = serverId
+    ? servers.find((s) => s.id === serverId)
+    : null;
   const [formData, setFormData] = useState({
-    name: '',
-    host: '',
-    port: '22',
-    username: '',
-    keyPath: '',
-    bastionHost: '',
-    bastionPort: '22',
-    bastionUsername: '',
-    bastionKeyPath: '',
-    project: '',
+    name: "",
+    host: "",
+    port: "22",
+    username: "",
+    keyPath: "",
+    bastionHost: "",
+    bastionPort: "22",
+    bastionUsername: "",
+    bastionKeyPath: "",
+    project: "",
   });
-  const [selectedKeyId, setSelectedKeyId] = useState<string>('');
-  const [selectedBastionKeyId, setSelectedBastionKeyId] = useState<string>('');
-  const [quickCommand, setQuickCommand] = useState('');
+  const [selectedKeyId, setSelectedKeyId] = useState<string>("");
+  const [selectedBastionKeyId, setSelectedBastionKeyId] = useState<string>("");
+  const [quickCommand, setQuickCommand] = useState("");
   const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [testResult, setTestResult] = useState<{
+    success: boolean;
+    message: string;
+  } | null>(null);
   const [showBastion, setShowBastion] = useState(false);
   const [showQuickActionModal, setShowQuickActionModal] = useState(false);
 
@@ -192,23 +290,27 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
         host: editingServer.host,
         port: editingServer.port.toString(),
         username: editingServer.username,
-        keyPath: editingServer.keyPath || '',
-        bastionHost: editingServer.bastionHost || '',
-        bastionPort: editingServer.bastionPort?.toString() || '22',
-        bastionUsername: editingServer.bastionUsername || '',
-        bastionKeyPath: editingServer.bastionKeyPath || '',
-        project: editingServer.project || '',
+        keyPath: editingServer.keyPath || "",
+        bastionHost: editingServer.bastionHost || "",
+        bastionPort: editingServer.bastionPort?.toString() || "22",
+        bastionUsername: editingServer.bastionUsername || "",
+        bastionKeyPath: editingServer.bastionKeyPath || "",
+        project: editingServer.project || "",
       });
 
       // Set selected key IDs if matching
       if (editingServer.keyPath) {
-        const matchingKey = pemKeys.find((k) => k.path === editingServer.keyPath);
+        const matchingKey = pemKeys.find(
+          (k) => k.path === editingServer.keyPath
+        );
         if (matchingKey) {
           setSelectedKeyId(matchingKey.id);
         }
       }
       if (editingServer.bastionKeyPath) {
-        const matchingKey = pemKeys.find((k) => k.path === editingServer.bastionKeyPath);
+        const matchingKey = pemKeys.find(
+          (k) => k.path === editingServer.bastionKeyPath
+        );
         if (matchingKey) {
           setSelectedBastionKeyId(matchingKey.id);
         }
@@ -220,20 +322,20 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
   useEffect(() => {
     if (!isOpen) {
       setFormData({
-        name: '',
-        host: '',
-        port: '22',
-        username: '',
-        keyPath: '',
-        bastionHost: '',
-        bastionPort: '22',
-        bastionUsername: '',
-        bastionKeyPath: '',
-        project: '',
+        name: "",
+        host: "",
+        port: "22",
+        username: "",
+        keyPath: "",
+        bastionHost: "",
+        bastionPort: "22",
+        bastionUsername: "",
+        bastionKeyPath: "",
+        project: "",
       });
-      setSelectedKeyId('');
-      setSelectedBastionKeyId('');
-      setQuickCommand('');
+      setSelectedKeyId("");
+      setSelectedBastionKeyId("");
+      setQuickCommand("");
       setTestResult(null);
       setTesting(false);
       setShowBastion(false);
@@ -266,7 +368,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
     }));
 
     // Clear quick command and close modal after parsing
-    setQuickCommand('');
+    setQuickCommand("");
     setShowQuickActionModal(false);
   };
 
@@ -282,7 +384,9 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
         username: formData.username,
         keyPath: formData.keyPath || undefined,
         bastionHost: formData.bastionHost || undefined,
-        bastionPort: formData.bastionPort ? parseInt(formData.bastionPort) : undefined,
+        bastionPort: formData.bastionPort
+          ? parseInt(formData.bastionPort)
+          : undefined,
         bastionUsername: formData.bastionUsername || undefined,
         bastionKeyPath: formData.bastionKeyPath || undefined,
         project: formData.project || undefined,
@@ -297,7 +401,9 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
         username: formData.username,
         keyPath: formData.keyPath || undefined,
         bastionHost: formData.bastionHost || undefined,
-        bastionPort: formData.bastionPort ? parseInt(formData.bastionPort) : undefined,
+        bastionPort: formData.bastionPort
+          ? parseInt(formData.bastionPort)
+          : undefined,
         bastionUsername: formData.bastionUsername || undefined,
         bastionKeyPath: formData.bastionKeyPath || undefined,
         project: formData.project || undefined,
@@ -322,7 +428,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
         setFormData({ ...formData, keyPath: selectedKey.path });
       }
     } else {
-      setFormData({ ...formData, keyPath: '' });
+      setFormData({ ...formData, keyPath: "" });
     }
   };
 
@@ -334,7 +440,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
         setFormData({ ...formData, bastionKeyPath: selectedKey.path });
       }
     } else {
-      setFormData({ ...formData, bastionKeyPath: '' });
+      setFormData({ ...formData, bastionKeyPath: "" });
     }
   };
 
@@ -343,7 +449,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
     if (!formData.host || !formData.username) {
       setTestResult({
         success: false,
-        message: 'Please fill in Host and Username fields',
+        message: "Please fill in Host and Username fields",
       });
       return;
     }
@@ -352,13 +458,15 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
     setTestResult(null);
 
     try {
-      const result = await invoke<string>('test_ssh_connection', {
+      const result = await invoke<string>("test_ssh_connection", {
         host: formData.host,
         port: parseInt(formData.port) || 22,
         username: formData.username,
         keyPath: formData.keyPath || null,
         bastionHost: formData.bastionHost || null,
-        bastionPort: formData.bastionPort ? parseInt(formData.bastionPort) : null,
+        bastionPort: formData.bastionPort
+          ? parseInt(formData.bastionPort)
+          : null,
         bastionUsername: formData.bastionUsername || null,
         bastionKeyPath: formData.bastionKeyPath || null,
       });
@@ -378,19 +486,30 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
   };
 
   return (
-    <DialogRoot open={isOpen} onOpenChange={(e) => !e.open && onClose()} size="lg">
+    <DialogRoot
+      open={isOpen}
+      onOpenChange={(e) => !e.open && onClose()}
+      size="lg"
+    >
       <DialogBackdrop />
       <DialogPositioner
         style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: '1rem',
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: "1rem",
         }}
       >
-        <DialogContent maxW="600px" maxH="90vh" display="flex" flexDirection="column">
+        <DialogContent
+          maxW="600px"
+          maxH="90vh"
+          display="flex"
+          flexDirection="column"
+        >
           <DialogHeader flexShrink={0}>
-            <DialogTitle>{editingServer ? 'Edit Server' : 'Add New Server'}</DialogTitle>
+            <DialogTitle>
+              {editingServer ? "Edit Server" : "Add New Server"}
+            </DialogTitle>
             <DialogCloseTrigger />
           </DialogHeader>
 
@@ -402,9 +521,20 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
             <form onSubmit={handleSubmit} id="server-form">
               <VStack gap={4} align="stretch">
                 <Box>
-                  <Button type="button" variant="outline" colorPalette="brand" width="full" onClick={() => setShowQuickActionModal(true)}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    colorPalette="brand"
+                    width="full"
+                    onClick={() => setShowQuickActionModal(true)}
+                  >
                     <HStack gap={2}>
-                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                      >
                         <path
                           d="M8 2L2 6L8 10L14 6L8 2Z"
                           stroke="currentColor"
@@ -412,96 +542,63 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                           strokeLinecap="round"
                           strokeLinejoin="round"
                         />
-                        <path d="M2 10L8 14L14 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                        <path
+                          d="M2 10L8 14L14 10"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
                       </svg>
                       <Text>Quick Fill from SSH Command</Text>
                     </HStack>
                   </Button>
                 </Box>
                 <Box>
-                  <Text fontSize="sm" fontWeight="semibold" color="gray.700" mb={2}>
+                  <Text
+                    fontSize="sm"
+                    fontWeight="semibold"
+                    color="gray.700"
+                    mb={2}
+                  >
                     Basic Information
                   </Text>
                   <VStack gap={3} align="stretch">
                     <Field.Root required>
                       <Field.Label>Server Name</Field.Label>
-                      <Input name="name" value={formData.name} onChange={handleChange} placeholder="Production Server" required />
+                      <Input
+                        name="name"
+                        value={formData.name}
+                        onChange={handleChange}
+                        placeholder="Production Server"
+                        required
+                      />
                     </Field.Root>
 
                     <Field.Root>
                       <Field.Label>Project</Field.Label>
-                      <Field.HelperText>Optional: Group servers by project (e.g., Service A, Service B)</Field.HelperText>
-                      <Input name="project" value={formData.project} onChange={handleChange} placeholder="Service A" list="project-list" />
+                      <Field.HelperText>
+                        Optional: Group servers by project (e.g., Service A,
+                        Service B)
+                      </Field.HelperText>
+                      <Input
+                        name="project"
+                        value={formData.project}
+                        onChange={handleChange}
+                        placeholder="Service A"
+                        list="project-list"
+                      />
                       <datalist id="project-list">
-                        {Array.from(new Set(servers.filter((s) => s.project).map((s) => s.project))).map((project) => (
+                        {Array.from(
+                          new Set(
+                            servers
+                              .filter((s) => s.project)
+                              .map((s) => s.project)
+                          )
+                        ).map((project) => (
                           <option key={project} value={project} />
                         ))}
                       </datalist>
-                    </Field.Root>
-
-                    <Grid templateColumns="2fr 1fr" gap={4}>
-                      <GridItem>
-                        <Field.Root required>
-                          <Field.Label>Host</Field.Label>
-                          <Input name="host" value={formData.host} onChange={handleChange} placeholder="192.168.1.100" required />
-                        </Field.Root>
-                      </GridItem>
-                      <GridItem>
-                        <Field.Root>
-                          <Field.Label>Port</Field.Label>
-                          <Input type="number" name="port" value={formData.port} onChange={handleChange} placeholder="22" />
-                        </Field.Root>
-                      </GridItem>
-                    </Grid>
-
-                    <Field.Root required>
-                      <Field.Label>Username</Field.Label>
-                      <Input name="username" value={formData.username} onChange={handleChange} placeholder="ec2-user" required />
-                    </Field.Root>
-
-                    <Field.Root>
-                      <Field.Label>SSH Key Path</Field.Label>
-                      <Field.HelperText>Leave empty if using password authentication</Field.HelperText>
-                      {pemKeys.length > 0 && (
-                        <Box mb={2}>
-                          <select
-                            value={selectedKeyId}
-                            onChange={(e) => handleKeySelect(e.target.value)}
-                            style={{
-                              width: '100%',
-                              padding: '0.5rem 0.75rem',
-                              fontSize: '0.875rem',
-                              border: '1px solid var(--chakra-colors-gray-200)',
-                              borderRadius: '0.375rem',
-                              backgroundColor: 'white',
-                            }}
-                            onFocus={(e) => {
-                              e.target.style.borderColor = 'var(--chakra-colors-brand-500)';
-                              e.target.style.boxShadow = '0 0 0 1px var(--chakra-colors-brand-500)';
-                            }}
-                            onBlur={(e) => {
-                              e.target.style.borderColor = 'var(--chakra-colors-gray-200)';
-                              e.target.style.boxShadow = 'none';
-                            }}
-                          >
-                            <option value="">Select from saved keys...</option>
-                            {pemKeys.map((key) => (
-                              <option key={key.id} value={key.id}>
-                                {key.name} ({key.path})
-                              </option>
-                            ))}
-                          </select>
-                        </Box>
-                      )}
-                      <Input
-                        name="keyPath"
-                        value={formData.keyPath}
-                        onChange={(e) => {
-                          handleChange(e);
-                          setSelectedKeyId('');
-                        }}
-                        placeholder="/path/to/key.pem"
-                      />
                     </Field.Root>
                   </VStack>
                 </Box>
@@ -519,7 +616,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                     onClick={() => setShowBastion(!showBastion)}
                   >
                     <Text fontSize="sm" color="gray.600">
-                      Bastion Host (Optional)
+                      Step 1: Bastion Host (Optional)
                     </Text>
                     <svg
                       width="16"
@@ -527,11 +624,19 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                       viewBox="0 0 16 16"
                       fill="none"
                       style={{
-                        transform: showBastion ? 'rotate(180deg)' : 'rotate(0deg)',
-                        transition: 'transform 0.2s',
+                        transform: showBastion
+                          ? "rotate(180deg)"
+                          : "rotate(0deg)",
+                        transition: "transform 0.2s",
                       }}
                     >
-                      <path d="M4 6L8 10L12 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path
+                        d="M4 6L8 10L12 6"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
                     </svg>
                   </Button>
                   {showBastion && (
@@ -575,29 +680,40 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
 
                         <Field.Root>
                           <Field.Label>Bastion SSH Key Path</Field.Label>
+                          <Field.HelperText>
+                            Required for bastion connection
+                          </Field.HelperText>
                           {pemKeys.length > 0 && (
                             <Box mb={2}>
                               <select
                                 value={selectedBastionKeyId}
-                                onChange={(e) => handleBastionKeySelect(e.target.value)}
+                                onChange={(e) =>
+                                  handleBastionKeySelect(e.target.value)
+                                }
                                 style={{
-                                  width: '100%',
-                                  padding: '0.5rem 0.75rem',
-                                  fontSize: '0.875rem',
-                                  border: '1px solid var(--chakra-colors-gray-200)',
-                                  borderRadius: '0.375rem',
-                                  backgroundColor: 'white',
+                                  width: "100%",
+                                  padding: "0.5rem 0.75rem",
+                                  fontSize: "0.875rem",
+                                  border:
+                                    "1px solid var(--chakra-colors-gray-200)",
+                                  borderRadius: "0.375rem",
+                                  backgroundColor: "white",
                                 }}
                                 onFocus={(e) => {
-                                  e.target.style.borderColor = 'var(--chakra-colors-brand-500)';
-                                  e.target.style.boxShadow = '0 0 0 1px var(--chakra-colors-brand-500)';
+                                  e.target.style.borderColor =
+                                    "var(--chakra-colors-brand-500)";
+                                  e.target.style.boxShadow =
+                                    "0 0 0 1px var(--chakra-colors-brand-500)";
                                 }}
                                 onBlur={(e) => {
-                                  e.target.style.borderColor = 'var(--chakra-colors-gray-200)';
-                                  e.target.style.boxShadow = 'none';
+                                  e.target.style.borderColor =
+                                    "var(--chakra-colors-gray-200)";
+                                  e.target.style.boxShadow = "none";
                                 }}
                               >
-                                <option value="">Select from saved keys...</option>
+                                <option value="">
+                                  Select from saved keys...
+                                </option>
                                 {pemKeys.map((key) => (
                                   <option key={key.id} value={key.id}>
                                     {key.name} ({key.path})
@@ -611,7 +727,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                             value={formData.bastionKeyPath}
                             onChange={(e) => {
                               handleChange(e);
-                              setSelectedBastionKeyId('');
+                              setSelectedBastionKeyId("");
                             }}
                             placeholder="/path/to/bastion-key.pem"
                           />
@@ -619,6 +735,107 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                       </VStack>
                     </Box>
                   )}
+                </Box>
+
+                <Box>
+                  <Text
+                    fontSize="sm"
+                    fontWeight="semibold"
+                    color="gray.700"
+                    mb={2}
+                  >
+                    Step 2: Target Server
+                  </Text>
+                  <VStack gap={3} align="stretch">
+                    <Grid templateColumns="2fr 1fr" gap={4}>
+                      <GridItem>
+                        <Field.Root required>
+                          <Field.Label>Host</Field.Label>
+                          <Input
+                            name="host"
+                            value={formData.host}
+                            onChange={handleChange}
+                            placeholder="192.168.1.100"
+                            required
+                          />
+                        </Field.Root>
+                      </GridItem>
+                      <GridItem>
+                        <Field.Root>
+                          <Field.Label>Port</Field.Label>
+                          <Input
+                            type="number"
+                            name="port"
+                            value={formData.port}
+                            onChange={handleChange}
+                            placeholder="22"
+                          />
+                        </Field.Root>
+                      </GridItem>
+                    </Grid>
+
+                    <Field.Root required>
+                      <Field.Label>Username</Field.Label>
+                      <Input
+                        name="username"
+                        value={formData.username}
+                        onChange={handleChange}
+                        placeholder="ec2-user"
+                        required
+                      />
+                    </Field.Root>
+
+                    <Field.Root>
+                      <Field.Label>SSH Key Path</Field.Label>
+                      <Field.HelperText>
+                        Optional: Leave empty if using password authentication
+                        or if bastion handles auth
+                      </Field.HelperText>
+                      {pemKeys.length > 0 && (
+                        <Box mb={2}>
+                          <select
+                            value={selectedKeyId}
+                            onChange={(e) => handleKeySelect(e.target.value)}
+                            style={{
+                              width: "100%",
+                              padding: "0.5rem 0.75rem",
+                              fontSize: "0.875rem",
+                              border: "1px solid var(--chakra-colors-gray-200)",
+                              borderRadius: "0.375rem",
+                              backgroundColor: "white",
+                            }}
+                            onFocus={(e) => {
+                              e.target.style.borderColor =
+                                "var(--chakra-colors-brand-500)";
+                              e.target.style.boxShadow =
+                                "0 0 0 1px var(--chakra-colors-brand-500)";
+                            }}
+                            onBlur={(e) => {
+                              e.target.style.borderColor =
+                                "var(--chakra-colors-gray-200)";
+                              e.target.style.boxShadow = "none";
+                            }}
+                          >
+                            <option value="">Select from saved keys...</option>
+                            {pemKeys.map((key) => (
+                              <option key={key.id} value={key.id}>
+                                {key.name} ({key.path})
+                              </option>
+                            ))}
+                          </select>
+                        </Box>
+                      )}
+                      <Input
+                        name="keyPath"
+                        value={formData.keyPath}
+                        onChange={(e) => {
+                          handleChange(e);
+                          setSelectedKeyId("");
+                        }}
+                        placeholder="/path/to/key.pem"
+                      />
+                    </Field.Root>
+                  </VStack>
                 </Box>
               </VStack>
             </form>
@@ -628,7 +845,12 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
               <VStack gap={3} align="stretch">
                 <HStack justify="space-between" align="center">
                   <Box>
-                    <Text fontSize="sm" fontWeight="semibold" color="gray.700" mb={1}>
+                    <Text
+                      fontSize="sm"
+                      fontWeight="semibold"
+                      color="gray.700"
+                      mb={1}
+                    >
                       Test Connection
                     </Text>
                     <Text fontSize="xs" color="gray.500">
@@ -649,7 +871,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                         <Text>Testing...</Text>
                       </HStack>
                     ) : (
-                      'Test Connection'
+                      "Test Connection"
                     )}
                   </Button>
                 </HStack>
@@ -657,9 +879,9 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                 {testResult && (
                   <Box
                     p={3}
-                    bg={testResult.success ? 'green.50' : 'red.50'}
+                    bg={testResult.success ? "green.50" : "red.50"}
                     border="1px"
-                    borderColor={testResult.success ? 'green.200' : 'red.200'}
+                    borderColor={testResult.success ? "green.200" : "red.200"}
                     rounded="md"
                   >
                     <HStack gap={2}>
@@ -667,7 +889,9 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                         width="20"
                         height="20"
                         style={{
-                          color: testResult.success ? 'var(--chakra-colors-green-500)' : 'var(--chakra-colors-red-500)',
+                          color: testResult.success
+                            ? "var(--chakra-colors-green-500)"
+                            : "var(--chakra-colors-red-500)",
                           flexShrink: 0,
                         }}
                         fill="currentColor"
@@ -687,7 +911,10 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                           />
                         )}
                       </svg>
-                      <Text fontSize="sm" color={testResult.success ? 'green.800' : 'red.800'}>
+                      <Text
+                        fontSize="sm"
+                        color={testResult.success ? "green.800" : "red.800"}
+                      >
                         {testResult.message}
                       </Text>
                     </HStack>
@@ -702,24 +929,33 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
               Cancel
             </Button>
             <Button type="submit" form="server-form" colorPalette="brand">
-              {editingServer ? 'Save Changes' : 'Add Server'}
+              {editingServer ? "Save Changes" : "Add Server"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </DialogPositioner>
 
       {/* Quick Action Modal */}
-      <DialogRoot open={showQuickActionModal} onOpenChange={(e) => setShowQuickActionModal(e.open)} size="md">
+      <DialogRoot
+        open={showQuickActionModal}
+        onOpenChange={(e) => setShowQuickActionModal(e.open)}
+        size="md"
+      >
         <DialogBackdrop />
         <DialogPositioner
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '1rem',
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "1rem",
           }}
         >
-          <DialogContent maxW="500px" maxH="85vh" display="flex" flexDirection="column">
+          <DialogContent
+            maxW="500px"
+            maxH="85vh"
+            display="flex"
+            flexDirection="column"
+          >
             <DialogHeader flexShrink={0}>
               <DialogTitle>Quick Fill from SSH Command</DialogTitle>
               <DialogCloseTrigger />
@@ -728,13 +964,24 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
             <DialogBody overflowY="auto" flex="1" minH={0}>
               <VStack gap={3} align="stretch">
                 <Text color="gray.600" fontSize="sm">
-                  Paste your SSH command here to automatically extract and fill the form fields.
+                  Paste your SSH command here to automatically extract and fill
+                  the form fields.
                 </Text>
                 <Text fontSize="xs" color="gray.500">
                   Supported formats:
-                  <br />• <code style={{ fontFamily: 'mono', fontSize: '0.75rem' }}>ssh -i key.pem user@host</code>
-                  <br />• <code style={{ fontFamily: 'mono', fontSize: '0.75rem' }}>ssh -i key.pem -p 2222 user@host</code>
-                  <br />• <code style={{ fontFamily: 'mono', fontSize: '0.75rem' }}>ssh -i key.pem -J bastion@host user@target</code>
+                  <br />•{" "}
+                  <code style={{ fontFamily: "mono", fontSize: "0.75rem" }}>
+                    ssh -i key.pem user@host
+                  </code>
+                  <br />•{" "}
+                  <code style={{ fontFamily: "mono", fontSize: "0.75rem" }}>
+                    ssh -i key.pem -p 2222 user@host
+                  </code>
+                  <br />•{" "}
+                  <code style={{ fontFamily: "mono", fontSize: "0.75rem" }}>
+                    ssh -i bastion-key.pem user@bastion -t "ssh -i
+                    target-key.pem user@target"
+                  </code>
                 </Text>
                 <Field.Root>
                   <Field.Label>SSH Command</Field.Label>
@@ -747,7 +994,7 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
                     fontSize="sm"
                     resize="vertical"
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                         e.preventDefault();
                         handleQuickParse();
                       }
@@ -758,10 +1005,17 @@ export function ServerForm({ isOpen, onClose, serverId }: ServerFormProps) {
             </DialogBody>
 
             <DialogFooter flexShrink={0}>
-              <Button variant="outline" onClick={() => setShowQuickActionModal(false)}>
+              <Button
+                variant="outline"
+                onClick={() => setShowQuickActionModal(false)}
+              >
                 Cancel
               </Button>
-              <Button colorPalette="brand" onClick={handleQuickParse} disabled={!quickCommand.trim()}>
+              <Button
+                colorPalette="brand"
+                onClick={handleQuickParse}
+                disabled={!quickCommand.trim()}
+              >
                 Parse & Fill Form
               </Button>
             </DialogFooter>

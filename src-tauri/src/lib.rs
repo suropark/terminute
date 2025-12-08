@@ -7,16 +7,22 @@ use tauri::{Emitter, State};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     pub id: String,
     pub name: String,
     pub host: String,
     pub port: u16,
     pub username: String,
+    #[serde(rename = "keyPath")]
     pub key_path: Option<String>,
+    #[serde(rename = "bastionHost")]
     pub bastion_host: Option<String>,
+    #[serde(rename = "bastionPort")]
     pub bastion_port: Option<u16>,
+    #[serde(rename = "bastionUsername")]
     pub bastion_username: Option<String>,
+    #[serde(rename = "bastionKeyPath")]
     pub bastion_key_path: Option<String>,
 }
 
@@ -33,19 +39,30 @@ pub struct AppState {
     pub servers: Arc<Mutex<HashMap<String, ServerConfig>>>,
 }
 
+// Expand ~ in paths to home directory
+fn expand_path(path: &str) -> String {
+    if path.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return path.replacen("~", &home, 1);
+        }
+    }
+    path.to_string()
+}
+
 #[tauri::command]
 async fn create_terminal_session(
     session_id: String,
-    server_id: String,
+    server: ServerConfig,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    let servers = state.servers.lock().await;
-    let server = servers
-        .get(&server_id)
-        .ok_or("Server not found")?
-        .clone();
-    drop(servers);
+    let mut server = server;
+    if let Some(ref key_path) = server.key_path {
+        server.key_path = Some(expand_path(key_path));
+    }
+    if let Some(ref bastion_key_path) = server.bastion_key_path {
+        server.bastion_key_path = Some(expand_path(bastion_key_path));
+    }
 
     // Create PTY
     let pty_system = NativePtySystem::default();
@@ -67,32 +84,72 @@ async fn create_terminal_session(
     cmd.arg("-o");
     cmd.arg("UserKnownHostsFile=/dev/null");
 
-    // Handle Bastion (Jump Host) connection
+    // Handle Bastion (Jump Host) connection - Sequential approach
+    // Step 1: Connect to bastion, Step 2: From bastion, connect to final server
     if let (Some(bastion_host), Some(bastion_username)) =
         (&server.bastion_host, &server.bastion_username)
     {
         let bastion_port = server.bastion_port.unwrap_or(22);
         
-        // Bastion key should be specified before -J option
+        // Step 1: Build bastion connection command
+        // Add bastion key if specified
         if let Some(bastion_key) = &server.bastion_key_path {
             cmd.arg("-i");
             cmd.arg(bastion_key);
         }
-
-        // Use ProxyJump (-J) for bastion connection
-        let jump_host = if bastion_port != 22 {
-            format!("{}@{}:{}", bastion_username, bastion_host, bastion_port)
+        
+        // Add SSH options for bastion connection
+        cmd.arg("-o");
+        cmd.arg("StrictHostKeyChecking=no");
+        cmd.arg("-o");
+        cmd.arg("UserKnownHostsFile=/dev/null");
+        
+        // Add bastion port if not default
+        if bastion_port != 22 {
+            cmd.arg("-p");
+            cmd.arg(bastion_port.to_string());
+        }
+        
+        // Build bastion connection string
+        let bastion_conn = format!("{}@{}", bastion_username, bastion_host);
+        cmd.arg(&bastion_conn);
+        
+        // Step 2: Build final server connection command to execute on bastion
+        // Use -t to allocate a pseudo-terminal for the nested SSH session
+        cmd.arg("-t");
+        
+        let mut final_ssh_cmd = String::from("ssh");
+        
+        // Add SSH options for final server connection
+        final_ssh_cmd.push_str(" -o StrictHostKeyChecking=no");
+        final_ssh_cmd.push_str(" -o UserKnownHostsFile=/dev/null");
+        
+        // Add target server key if specified (optional)
+        if let Some(key_path) = &server.key_path {
+            final_ssh_cmd.push_str(&format!(" -i {}", key_path));
+        }
+        
+        // Add target host port if not default
+        if server.port != 22 {
+            final_ssh_cmd.push_str(&format!(" -p {}", server.port));
+        }
+        
+        // Build final server connection string
+        let final_username = if server.username.is_empty() {
+            bastion_username.as_str()
         } else {
-            format!("{}@{}", bastion_username, bastion_host)
+            &server.username
         };
-        cmd.arg("-J");
-        cmd.arg(jump_host);
-    }
-
-    // Add target server key if specified (for direct connection or final server)
-    if let Some(key_path) = &server.key_path {
-        cmd.arg("-i");
-        cmd.arg(key_path);
+        final_ssh_cmd.push_str(&format!(" {}@{}", final_username, server.host));
+        
+        // Execute the final SSH command on the bastion
+        cmd.arg(&final_ssh_cmd);
+    } else {
+        // Direct connection - use key_path
+        if let Some(key_path) = &server.key_path {
+            cmd.arg("-i");
+            cmd.arg(key_path);
+        }
     }
 
     // Add target host port (only if not default)
@@ -250,41 +307,71 @@ async fn test_ssh_connection(
     cmd.arg("-o");
     cmd.arg("PasswordAuthentication=no");
 
-    // Handle Bastion (Jump Host) connection
+    // Handle Bastion (Jump Host) connection - Sequential approach
+    // Step 1: Connect to bastion, Step 2: From bastion, connect to final server
     if let (Some(bastion_host), Some(bastion_username)) = (bastion_host, bastion_username) {
         let bastion_port = bastion_port.unwrap_or(22);
         
-        // Bastion key should be specified before -J option
+        // Step 1: Build bastion connection command
+        // Add bastion key if specified
         if let Some(bastion_key) = bastion_key_path {
             cmd.arg("-i");
-            cmd.arg(bastion_key);
+            cmd.arg(expand_path(&bastion_key));
+        }
+        
+        // Add bastion port if not default
+        if bastion_port != 22 {
+            cmd.arg("-p");
+            cmd.arg(bastion_port.to_string());
+        }
+        
+        // Build bastion connection string
+        let bastion_conn = format!("{}@{}", bastion_username, bastion_host);
+        cmd.arg(&bastion_conn);
+        
+        // Step 2: Build final server connection command to execute on bastion
+        let mut final_ssh_cmd = String::from("ssh");
+        
+        // Add SSH options for final server connection
+        final_ssh_cmd.push_str(" -o StrictHostKeyChecking=no");
+        final_ssh_cmd.push_str(" -o UserKnownHostsFile=/dev/null");
+        final_ssh_cmd.push_str(" -o ConnectTimeout=5");
+        final_ssh_cmd.push_str(" -o BatchMode=yes");
+        final_ssh_cmd.push_str(" -o PasswordAuthentication=no");
+        
+        // Add target server key if specified (optional)
+        if let Some(key_path) = key_path {
+            final_ssh_cmd.push_str(&format!(" -i {}", expand_path(&key_path)));
+        }
+        
+        // Add target host port if not default
+        if port != 22 {
+            final_ssh_cmd.push_str(&format!(" -p {}", port));
+        }
+        
+        // Build final server connection string with test command
+        final_ssh_cmd.push_str(&format!(" {}@{}", username, host));
+        final_ssh_cmd.push_str(" echo 'Connection successful'");
+        
+        // Execute the final SSH command on the bastion
+        cmd.arg(&final_ssh_cmd);
+    } else {
+        // Direct connection - use key_path
+        if let Some(key_path) = key_path {
+            cmd.arg("-i");
+            cmd.arg(expand_path(&key_path));
         }
 
-        // Use ProxyJump (-J) for bastion connection
-        let jump_host = if bastion_port != 22 {
-            format!("{}@{}:{}", bastion_username, bastion_host, bastion_port)
-        } else {
-            format!("{}@{}", bastion_username, bastion_host)
-        };
-        cmd.arg("-J");
-        cmd.arg(jump_host);
-    }
+        // Add target host port (only if not default)
+        if port != 22 {
+            cmd.arg("-p");
+            cmd.arg(port.to_string());
+        }
 
-    // Add target server key if specified
-    if let Some(key_path) = key_path {
-        cmd.arg("-i");
-        cmd.arg(key_path);
+        // Add target host with a simple command to test connection
+        cmd.arg(format!("{}@{}", username, host));
+        cmd.arg("echo 'Connection successful'");
     }
-
-    // Add target host port (only if not default)
-    if port != 22 {
-        cmd.arg("-p");
-        cmd.arg(port.to_string());
-    }
-
-    // Add target host with a simple command to test connection
-    cmd.arg(format!("{}@{}", username, host));
-    cmd.arg("echo 'Connection successful'");
 
     // Execute command with timeout
     let output_result = tokio::task::spawn_blocking(move || {

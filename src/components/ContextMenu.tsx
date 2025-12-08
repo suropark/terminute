@@ -1,6 +1,6 @@
-import { Box, VStack, Text, HStack } from '@chakra-ui/react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { useEffect, useRef } from 'react';
+import { Box, VStack, Text, HStack } from "@chakra-ui/react";
+import { motion, AnimatePresence } from "framer-motion";
+import { useEffect, useRef } from "react";
 
 interface ContextMenuProps {
   x: number;
@@ -15,7 +15,13 @@ interface ContextMenuProps {
   }>;
 }
 
-export function ContextMenu({ x, y, isOpen, onClose, items }: ContextMenuProps) {
+export function ContextMenu({
+  x,
+  y,
+  isOpen,
+  onClose,
+  items,
+}: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -28,17 +34,17 @@ export function ContextMenu({ x, y, isOpen, onClose, items }: ContextMenuProps) 
     };
 
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === "Escape") {
         onClose();
       }
     };
 
-    document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('keydown', handleEscape);
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleEscape);
 
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleEscape);
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleEscape);
     };
   }, [isOpen, onClose]);
 
@@ -105,19 +111,23 @@ export function ContextMenu({ x, y, isOpen, onClose, items }: ContextMenuProps) 
                 py={2}
                 cursor="pointer"
                 transition="all 0.15s"
-                color={item.danger ? 'red.600' : 'gray.700'}
+                color={item.danger ? "red.600" : "gray.700"}
                 _hover={{
-                  bg: item.danger ? 'red.50' : 'gray.50',
-                  color: item.danger ? 'red.700' : 'gray.900',
+                  bg: item.danger ? "red.50" : "gray.50",
+                  color: item.danger ? "red.700" : "gray.900",
                 }}
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   item.onClick();
-                  onClose();
+                  // Delay closing to allow confirm dialogs to show
+                  setTimeout(() => {
+                    onClose();
+                  }, 0);
                 }}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     item.onClick();
                     onClose();
@@ -126,11 +136,20 @@ export function ContextMenu({ x, y, isOpen, onClose, items }: ContextMenuProps) 
               >
                 <HStack gap={2} align="center">
                   {item.icon && (
-                    <Box w={4} h={4} display="flex" alignItems="center" justifyContent="center">
+                    <Box
+                      w={4}
+                      h={4}
+                      display="flex"
+                      alignItems="center"
+                      justifyContent="center"
+                    >
                       {item.icon}
                     </Box>
                   )}
-                  <Text fontSize="sm" fontWeight={item.danger ? 'semibold' : 'normal'}>
+                  <Text
+                    fontSize="sm"
+                    fontWeight={item.danger ? "semibold" : "normal"}
+                  >
                     {item.label}
                   </Text>
                 </HStack>
@@ -142,4 +161,3 @@ export function ContextMenu({ x, y, isOpen, onClose, items }: ContextMenuProps) 
     </AnimatePresence>
   );
 }
-

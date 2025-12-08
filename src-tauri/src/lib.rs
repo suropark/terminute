@@ -5,6 +5,8 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use tauri::{Emitter, State};
 use tokio::sync::Mutex;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +51,120 @@ fn expand_path(path: &str) -> String {
     path.to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PemKeyValidationResult {
+    pub is_valid: bool,
+    pub exists: bool,
+    pub has_valid_permissions: Option<bool>, // None on Windows or if check fails
+    pub is_valid_format: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Internal validation function (not exposed as Tauri command)
+async fn validate_pem_key_internal(expanded_path: &str) -> PemKeyValidationResult {
+    let path = std::path::Path::new(expanded_path);
+    let mut result = PemKeyValidationResult {
+        is_valid: true,
+        exists: false,
+        has_valid_permissions: None,
+        is_valid_format: false,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    // Check if file exists
+    if !path.exists() {
+        result.is_valid = false;
+        result.errors.push(format!("PEM key file does not exist: {}", expanded_path));
+        return result;
+    }
+    result.exists = true;
+
+    // Check if it's a file (not a directory)
+    if !path.is_file() {
+        result.is_valid = false;
+        result.errors.push(format!("Path is not a file: {}", expanded_path));
+        return result;
+    }
+
+    // Check file permissions (Unix only)
+    #[cfg(unix)]
+    {
+        match std::fs::metadata(&path) {
+            Ok(metadata) => {
+                let permissions = metadata.permissions();
+                let mode = permissions.mode();
+                // Check if permissions are 600 (0o600 = 384 in decimal)
+                // Allow 400 (0o400 = 256) as well, which is also secure
+                let file_mode = mode & 0o777;
+                if file_mode != 0o600 && file_mode != 0o400 {
+                    result.warnings.push(format!(
+                        "File permissions are {:o}, recommended: 600 (rw-------) or 400 (r--------) for security",
+                        file_mode
+                    ));
+                    result.has_valid_permissions = Some(false);
+                } else {
+                    result.has_valid_permissions = Some(true);
+                }
+            }
+            Err(e) => {
+                result.warnings.push(format!("Could not check file permissions: {}", e));
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        // On Windows, file permissions work differently
+        // We can't easily check Unix-style permissions, so we skip this check
+        result.has_valid_permissions = None;
+    }
+
+    // Validate PEM format by checking file content
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            // Check for PEM key markers
+            let has_begin = content.contains("-----BEGIN") || content.contains("----- BEGIN");
+            let has_end = content.contains("-----END") || content.contains("----- END");
+            
+            if has_begin && has_end {
+                // Additional check: verify it's a valid key type
+                let is_rsa = content.contains("RSA PRIVATE KEY") || content.contains("RSA PUBLIC KEY");
+                let is_ec = content.contains("EC PRIVATE KEY") || content.contains("EC PUBLIC KEY");
+                let is_ed25519 = content.contains("OPENSSH PRIVATE KEY") || content.contains("ED25519");
+                let is_public = content.contains("PUBLIC KEY");
+                
+                if is_rsa || is_ec || is_ed25519 || is_public {
+                    result.is_valid_format = true;
+                } else {
+                    result.is_valid_format = false;
+                    result.errors.push("File contains BEGIN/END markers but key type is unrecognized".to_string());
+                    result.is_valid = false;
+                }
+            } else {
+                result.is_valid_format = false;
+                result.errors.push("File does not appear to be a valid PEM key (missing BEGIN/END markers)".to_string());
+                result.is_valid = false;
+            }
+        }
+        Err(e) => {
+            result.is_valid = false;
+            result.errors.push(format!("Could not read file: {}", e));
+        }
+    }
+
+    result
+}
+
+/// Validate PEM key file: existence, permissions, and format
+#[tauri::command]
+async fn validate_pem_key(key_path: String) -> Result<PemKeyValidationResult, String> {
+    let expanded_path = expand_path(&key_path);
+    Ok(validate_pem_key_internal(&expanded_path).await)
+}
+
 #[tauri::command]
 async fn create_terminal_session(
     session_id: String,
@@ -58,10 +174,48 @@ async fn create_terminal_session(
 ) -> Result<(), String> {
     let mut server = server;
     if let Some(ref key_path) = server.key_path {
-        server.key_path = Some(expand_path(key_path));
+        let expanded = expand_path(key_path);
+        // Validate key before using it
+        let validation = validate_pem_key_internal(&expanded).await;
+        if !validation.exists {
+            return Err(format!("PEM key file does not exist: {}", expanded));
+        }
+        if !validation.is_valid_format {
+            return Err(format!(
+                "Invalid PEM key format: {}. Errors: {}",
+                expanded,
+                validation.errors.join(", ")
+            ));
+        }
+        if let Some(has_valid_perms) = validation.has_valid_permissions {
+            if !has_valid_perms && !validation.warnings.is_empty() {
+                // Log warning but don't block connection
+                eprintln!("Warning: {}", validation.warnings.join(", "));
+            }
+        }
+        server.key_path = Some(expanded);
     }
     if let Some(ref bastion_key_path) = server.bastion_key_path {
-        server.bastion_key_path = Some(expand_path(bastion_key_path));
+        let expanded = expand_path(bastion_key_path);
+        // Validate bastion key before using it
+        let validation = validate_pem_key_internal(&expanded).await;
+        if !validation.exists {
+            return Err(format!("Bastion PEM key file does not exist: {}", expanded));
+        }
+        if !validation.is_valid_format {
+            return Err(format!(
+                "Invalid bastion PEM key format: {}. Errors: {}",
+                expanded,
+                validation.errors.join(", ")
+            ));
+        }
+        if let Some(has_valid_perms) = validation.has_valid_permissions {
+            if !has_valid_perms && !validation.warnings.is_empty() {
+                // Log warning but don't block connection
+                eprintln!("Warning: {}", validation.warnings.join(", "));
+            }
+        }
+        server.bastion_key_path = Some(expanded);
     }
 
     // Create PTY
@@ -292,6 +446,37 @@ async fn test_ssh_connection(
 ) -> Result<String, String> {
     use std::process::Command;
 
+    // Validate keys before testing connection
+    if let Some(ref key) = key_path {
+        let expanded = expand_path(key);
+        let validation = validate_pem_key_internal(&expanded).await;
+        if !validation.exists {
+            return Err(format!("PEM key file does not exist: {}", expanded));
+        }
+        if !validation.is_valid_format {
+            return Err(format!(
+                "Invalid PEM key format: {}. Errors: {}",
+                expanded,
+                validation.errors.join(", ")
+            ));
+        }
+    }
+
+    if let Some(ref bastion_key) = bastion_key_path {
+        let expanded = expand_path(bastion_key);
+        let validation = validate_pem_key_internal(&expanded).await;
+        if !validation.exists {
+            return Err(format!("Bastion PEM key file does not exist: {}", expanded));
+        }
+        if !validation.is_valid_format {
+            return Err(format!(
+                "Invalid bastion PEM key format: {}. Errors: {}",
+                expanded,
+                validation.errors.join(", ")
+            ));
+        }
+    }
+
     // Build SSH command
     let mut cmd = Command::new("ssh");
     
@@ -407,6 +592,7 @@ pub fn run() {
             resize_terminal,
             close_terminal_session,
             test_ssh_connection,
+            validate_pem_key,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

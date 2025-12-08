@@ -25,3 +25,5 @@ dist-ssr
 
 # Claude/Cursor settings
 .claude/
+
+.cursor/

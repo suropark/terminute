@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import {
   Box,
   Button,
@@ -19,8 +19,10 @@ import {
   Badge,
   IconButton,
   Flex,
+  Spinner,
 } from '@chakra-ui/react';
 import { useStore } from '../store/useStore';
+import { invoke } from '@tauri-apps/api/core';
 
 interface PemKeyManagerProps {
   isOpen: boolean;
@@ -41,22 +43,114 @@ export function PemKeyManager({ isOpen, onClose }: PemKeyManagerProps) {
     path: '',
     description: '',
   });
+  const [validating, setValidating] = useState(false);
+  const [validationResult, setValidationResult] = useState<{
+    isValid: boolean;
+    exists: boolean;
+    hasValidPermissions: boolean | null;
+    isValidFormat: boolean;
+    errors: string[];
+    warnings: string[];
+  } | null>(null);
 
   const usageStats = getPemKeyUsage();
 
-  const handleAddPemKey = (e: React.FormEvent) => {
+  const handleValidateKey = async () => {
+    if (!formData.path.trim()) {
+      setValidationResult({
+        isValid: false,
+        exists: false,
+        hasValidPermissions: null,
+        isValidFormat: false,
+        errors: ['Please enter a key path'],
+        warnings: [],
+      });
+      return;
+    }
+
+    setValidating(true);
+    setValidationResult(null);
+
+    try {
+      const result = await invoke<{
+        isValid: boolean;
+        exists: boolean;
+        hasValidPermissions: boolean | null;
+        isValidFormat: boolean;
+        errors: string[];
+        warnings: string[];
+      }>('validate_pem_key', {
+        keyPath: formData.path.trim(),
+      });
+
+      setValidationResult(result);
+    } catch (error) {
+      setValidationResult({
+        isValid: false,
+        exists: false,
+        hasValidPermissions: null,
+        isValidFormat: false,
+        errors: [error instanceof Error ? error.message : String(error)],
+        warnings: [],
+      });
+    } finally {
+      setValidating(false);
+    }
+  };
+
+  const handleAddPemKey = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.name.trim() || !formData.path.trim()) return;
 
-    addPemKey({
-      name: formData.name.trim(),
-      path: formData.path.trim(),
-      description: formData.description.trim() || undefined,
-    });
+    // Validate before adding
+    setValidating(true);
+    try {
+      const result = await invoke<{
+        isValid: boolean;
+        exists: boolean;
+        hasValidPermissions: boolean | null;
+        isValidFormat: boolean;
+        errors: string[];
+        warnings: string[];
+      }>('validate_pem_key', {
+        keyPath: formData.path.trim(),
+      });
 
-    setFormData({ name: '', path: '', description: '' });
-    setShowAddForm(false);
+      setValidationResult(result);
+
+      // Only add if validation passes (warnings are OK, but errors are not)
+      if (result.isValid && result.exists && result.isValidFormat) {
+        addPemKey({
+          name: formData.name.trim(),
+          path: formData.path.trim(),
+          description: formData.description.trim() || undefined,
+        });
+
+        setFormData({ name: '', path: '', description: '' });
+        setValidationResult(null);
+        setShowAddForm(false);
+      }
+    } catch (error) {
+      setValidationResult({
+        isValid: false,
+        exists: false,
+        hasValidPermissions: null,
+        isValidFormat: false,
+        errors: [error instanceof Error ? error.message : String(error)],
+        warnings: [],
+      });
+    } finally {
+      setValidating(false);
+    }
   };
+
+  // Reset validation when dialog closes
+  useEffect(() => {
+    if (!showAddForm) {
+      setValidationResult(null);
+      setValidating(false);
+    }
+  }, [showAddForm]);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
@@ -323,15 +417,86 @@ export function PemKeyManager({ isOpen, onClose }: PemKeyManagerProps) {
                   <Field.Root required>
                     <Field.Label>Path</Field.Label>
                     <Field.HelperText>Full path to the PEM key file</Field.HelperText>
-                    <Input
-                      name="path"
-                      value={formData.path}
-                      onChange={handleChange}
-                      placeholder="/path/to/key.pem"
-                      required
-                      fontFamily="mono"
-                    />
+                    <HStack gap={2}>
+                      <Input
+                        name="path"
+                        value={formData.path}
+                        onChange={handleChange}
+                        placeholder="/path/to/key.pem"
+                        required
+                        fontFamily="mono"
+                        flex="1"
+                      />
+                      <Button
+                        type="button"
+                        onClick={handleValidateKey}
+                        disabled={!formData.path.trim() || validating}
+                        size="sm"
+                        variant="outline"
+                      >
+                        {validating ? <Spinner size="xs" /> : 'Validate'}
+                      </Button>
+                    </HStack>
                   </Field.Root>
+
+                  {/* Validation Results */}
+                  {validationResult && (
+                    <Box>
+                      {validationResult.errors.length > 0 && (
+                        <Box p={3} bg="red.50" border="1px" borderColor="red.200" rounded="md" mb={2}>
+                          <VStack align="start" gap={2}>
+                            <Text fontSize="sm" fontWeight="semibold" color="red.800">
+                              Validation Errors:
+                            </Text>
+                            {validationResult.errors.map((error, idx) => (
+                              <Text key={idx} fontSize="xs" color="red.700">
+                                • {error}
+                              </Text>
+                            ))}
+                          </VStack>
+                        </Box>
+                      )}
+
+                      {validationResult.warnings.length > 0 && (
+                        <Box p={3} bg="orange.50" border="1px" borderColor="orange.200" rounded="md" mb={2}>
+                          <VStack align="start" gap={2}>
+                            <Text fontSize="sm" fontWeight="semibold" color="orange.800">
+                              Warnings:
+                            </Text>
+                            {validationResult.warnings.map((warning, idx) => (
+                              <Text key={idx} fontSize="xs" color="orange.700">
+                                • {warning}
+                              </Text>
+                            ))}
+                          </VStack>
+                        </Box>
+                      )}
+
+                      {validationResult.isValid && validationResult.exists && validationResult.isValidFormat && (
+                        <Box p={3} bg="green.50" border="1px" borderColor="green.200" rounded="md">
+                          <HStack gap={2}>
+                            <svg
+                              width="20"
+                              height="20"
+                              style={{ color: 'var(--chakra-colors-green-500)', flexShrink: 0 }}
+                              fill="currentColor"
+                              viewBox="0 0 20 20"
+                            >
+                              <path
+                                fillRule="evenodd"
+                                d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z"
+                                clipRule="evenodd"
+                              />
+                            </svg>
+                            <Text fontSize="sm" color="green.800">
+                              PEM key file is valid
+                              {validationResult.hasValidPermissions === true && ' and has secure permissions'}
+                            </Text>
+                          </HStack>
+                        </Box>
+                      )}
+                    </Box>
+                  )}
 
                   <Field.Root>
                     <Field.Label>Description (Optional)</Field.Label>
@@ -350,8 +515,20 @@ export function PemKeyManager({ isOpen, onClose }: PemKeyManagerProps) {
               <Button variant="outline" onClick={() => setShowAddForm(false)}>
                 Cancel
               </Button>
-              <Button type="submit" form="pemkey-form" colorPalette="brand">
-                Add Key
+              <Button
+                type="submit"
+                form="pemkey-form"
+                colorPalette="brand"
+                disabled={validating || (validationResult !== null && !validationResult.isValid)}
+              >
+                {validating ? (
+                  <HStack gap={2}>
+                    <Spinner size="xs" />
+                    <Text>Validating...</Text>
+                  </HStack>
+                ) : (
+                  'Add Key'
+                )}
               </Button>
             </DialogFooter>
           </DialogContent>

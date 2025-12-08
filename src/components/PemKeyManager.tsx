@@ -126,18 +126,9 @@ export function PemKeyManager({ isOpen, onClose }: PemKeyManagerProps) {
           description: formData.description.trim() || undefined,
         });
 
-    setFormData({ name: '', path: '', description: '' });
-    setValidationResult(null);
-    setShowAddForm(false);
-  };
-
-  // Reset validation when dialog closes
-  useEffect(() => {
-    if (!showAddForm) {
-      setValidationResult(null);
-      setValidating(false);
-    }
-  }, [showAddForm]);
+        setFormData({ name: '', path: '', description: '' });
+        setValidationResult(null);
+        setShowAddForm(false);
       }
     } catch (error) {
       setValidationResult({
@@ -152,6 +143,14 @@ export function PemKeyManager({ isOpen, onClose }: PemKeyManagerProps) {
       setValidating(false);
     }
   };
+
+  // Reset validation when dialog closes
+  useEffect(() => {
+    if (!showAddForm) {
+      setValidationResult(null);
+      setValidating(false);
+    }
+  }, [showAddForm]);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });

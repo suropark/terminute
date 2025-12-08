@@ -266,6 +266,13 @@ export function PemKeyManager({ isOpen, onClose }: PemKeyManagerProps) {
                   </Box>
                 ) : (
                   <VStack gap={2} align="stretch">
+                    {/* Add PEM Key Button */}
+                    <Flex justifyContent="flex-end">
+                      <Button colorPalette="brand" size="sm" onClick={() => setShowAddForm(true)}>
+                        Add PEM Key
+                      </Button>
+                    </Flex>
+
                     {/* Table Header */}
                     <Box px={4} py={2} bg="gray.100" rounded="md" display="grid" gridTemplateColumns="2fr 2fr 1fr 2fr 80px" gap={4}>
                       <Text fontSize="xs" fontWeight="semibold" color="gray.700">
